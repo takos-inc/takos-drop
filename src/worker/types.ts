@@ -1,5 +1,6 @@
-import type { AnyObjectBucketBinding } from "./bucket";
-import type { AnySQLiteBinding } from "./sqlite";
+import type { InterfaceTokenCache } from "@takos-inc/edge-kit/auth";
+import type { AnyBucketBinding } from "@takos-inc/edge-kit/bucket";
+import type { AnySqliteBinding } from "@takos-inc/edge-kit/sqlite";
 
 export interface EdgeFetcher {
   fetch(request: Request): Promise<Response>;
@@ -11,8 +12,8 @@ export interface ExecutionContextLike {
 }
 
 export interface DropEnv {
-  DB: AnySQLiteBinding;
-  BUCKET: AnyObjectBucketBinding;
+  DB: AnySqliteBinding;
+  BUCKET: AnyBucketBinding;
   ASSETS?: EdgeFetcher;
   APP_URL?: string;
   APP_WORKSPACE_ID?: string;
@@ -28,4 +29,5 @@ export interface DropEnv {
   ALLOW_UNAUTHENTICATED_ACCESS?: string;
   MCP_ALLOW_UNAUTHENTICATED?: string;
   __OIDC_FETCH__?: typeof fetch;
+  __INTERFACE_TOKEN_CACHE__?: InterfaceTokenCache;
 }
