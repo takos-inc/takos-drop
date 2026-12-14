@@ -12,7 +12,7 @@ Self-hostable, zero-knowledge encrypted pastebin and temporary file drop (up to 
 
 ## MCP Tools (`/mcp`)
 
-Authenticate with `Authorization: Bearer <MCP_AUTH_TOKEN>` (auto-generated via write-only `private_inputs_wo` unless `mcp_allow_unauthenticated = true`) or a Takosumi Interface OAuth Bearer JWT.
+Authenticate with `Authorization: Bearer <MCP_AUTH_TOKEN>` (auto-generated via write-only `private_inputs_wo` unless `mcp_allow_unauthenticated = true`), a Takosumi Interface OAuth opaque token (`taksrv_*` verified via `/oauth/userinfo`), or an OIDC Bearer JWT. Supports MCP protocol revisions `2025-11-25` and `2025-06-18`.
 
 | Tool | Description |
 | --- | --- |

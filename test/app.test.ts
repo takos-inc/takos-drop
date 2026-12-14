@@ -1,14 +1,19 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { createInterfaceTokenCache } from "@takos-inc/edge-kit/auth";
+import {
+  createMockD1Database,
+  createMockEdgeBucket,
+  createMockEdgeSqlite,
+  createMockInterfaceOAuthFetch,
+  createMockR2Bucket,
+} from "@takos-inc/edge-kit/testing";
+import { createEdgeSqliteClient } from "@takos-inc/edge-kit/sqlite";
 import { decryptDropPayload, encryptDropPayload, toBase64 } from "../src/shared/crypto";
 import { createDrop, sanitizeMimeType, sweepExpiredDrops } from "../src/worker/db";
 import { handleFetch } from "../src/worker/index";
 import type { DropEnv } from "../src/worker/types";
-import { createTestD1Database } from "./d1-adapter";
-import { createTestEdgeObjectBucket } from "./edge-bucket-adapter";
-import { createTestEdgeSQLiteDatabase } from "./edge-sqlite-adapter";
-import { createTestR2Bucket } from "./r2-adapter";
 
 const root = resolve(import.meta.dir, "..");
 const schemaSql = readFileSync(join(root, "migrations", "0001_init.sql"), "utf8");
@@ -20,13 +25,13 @@ afterEach(() => {
   cleanups = [];
 });
 
-function createEnv(
+async function createEnv(
   overrides: Partial<DropEnv> = {},
   runtime: "edge-v1" | "d1-r2" = "edge-v1",
 ) {
   if (runtime === "edge-v1") {
-    const { db, close } = createTestEdgeSQLiteDatabase(schemaSql);
-    const { bucket, store, hooks } = createTestEdgeObjectBucket();
+    const { db, close } = await createMockEdgeSqlite({ schemaSql });
+    const { bucket, store, hooks } = createMockEdgeBucket();
     cleanups.push(close);
     return {
       env: {
@@ -41,8 +46,8 @@ function createEnv(
       hooks,
     };
   }
-  const { db, close } = createTestD1Database(schemaSql);
-  const { bucket, store } = createTestR2Bucket();
+  const { db, close } = await createMockD1Database({ schemaSql });
+  const { bucket, store } = createMockR2Bucket();
   cleanups.push(close);
   return {
     env: {
@@ -53,7 +58,7 @@ function createEnv(
       ...overrides,
     } satisfies DropEnv,
     hasObject: (k: string) => store.has(k),
-    getBytes: (k: string) => store.get(k),
+    getBytes: (k: string) => store.get(k)?.bytes,
     hooks: null,
   };
 }
@@ -106,7 +111,12 @@ describe("Zero-Knowledge WebCrypto AES-256-GCM & MIME Validation", () => {
 for (const runtime of ["edge-v1", "d1-r2"] as const) {
   describe(`Zero-Knowledge Upload, Claim Lifecycle & Durable Cleanup (${runtime})`, () => {
     test("enforces POST on burn-after-read (P1-11), handles concurrent delayed reads safely (P1-1), and deletes from bucket + SQLite", async () => {
-      const { env, hasObject, getBytes, hooks } = createEnv({}, runtime);
+      const { env, hasObject, getBytes, hooks } = await createEnv({}, runtime);
+      const health = await req(env, "/healthz");
+      expect(health.status).toBe(200);
+      expect(await health.json()).toEqual({ ok: true, service: "takos-drop", version: "0.2.0" });
+      expect(health.headers.get("Content-Security-Policy")).toContain("img-src 'self' data:");
+
       const secret = "one-time-launch-code-9999";
       const { keyBase64Url, ciphertext } = await encryptDropPayload(
         new TextEncoder().encode(secret),
@@ -140,6 +150,17 @@ for (const runtime of ["edge-v1", "d1-r2"] as const) {
       const missingRes = await req(env, "/api/drops/missing-drop-id-000");
       expect(missingRes.status).toBe(404);
       expect(missingRes.headers.get("Content-Type")).toContain("application/json");
+
+      // Non-object JSON body rejected with 400
+      expect(
+        (
+          await req(env, "/api/drops", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(null),
+          })
+        ).status,
+      ).toBe(400);
 
       // Stored object does NOT contain plaintext
       const storedBlob = getBytes(`drops/${created.drop.id}`)!;
@@ -175,13 +196,28 @@ for (const runtime of ["edge-v1", "d1-r2"] as const) {
 
       // After burn completion, object and row are gone
       expect(hasObject(`drops/${created.drop.id}`)).toBe(false);
+
+      // Unicode surrogate-pair truncation boundary for filename (179 ASCII + 📄) & language (31 ASCII + 📄)
+      const unicodeDrop = await req(env, "/api/drops", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          content: "unicode-test",
+          encrypted: false,
+          kind: "file",
+          filename: `${"a".repeat(179)}📄`,
+          language: `${"l".repeat(31)}📄`,
+          ttl: "1h",
+        }),
+      });
+      expect(unicodeDrop.status).toBe(201);
     });
   });
 }
 
 describe("Durable Deletion Recovery, Transient Read Recovery & Lazy Sweep (edge-v1)", () => {
   test("recovers from transient bucket read failure (P1-1) and failed bucket deletion via pending_object_deletes (P1-2)", async () => {
-    const { env, hasObject, hooks } = createEnv({}, "edge-v1");
+    const { env, hasObject, hooks } = await createEnv({}, "edge-v1");
     const { drop } = await createDrop(env.DB, env.BUCKET, {
       bytes: new Uint8Array([10, 20, 30, 40]),
       encrypted: true,
@@ -201,14 +237,24 @@ describe("Durable Deletion Recovery, Transient Read Recovery & Lazy Sweep (edge-
     expect(retryRes.status).toBe(200);
     // Bucket delete failed transiently so blob still exists right now, queued durably in SQLite
     expect(hasObject(`drops/${drop.id}`)).toBe(true);
+    const db = createEdgeSqliteClient(env.DB);
+    expect((await db.queryFirst<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM drops"))?.cnt).toBe(0);
+    expect(
+      (await db.queryFirst<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM pending_object_deletes"))
+        ?.cnt,
+    ).toBe(1);
 
     // Subsequent sweep retries pending_object_deletes and cleanly deletes the blob (zero orphan)!
     await sweepExpiredDrops(env.DB, env.BUCKET);
     expect(hasObject(`drops/${drop.id}`)).toBe(false);
+    expect(
+      (await db.queryFirst<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM pending_object_deletes"))
+        ?.cnt,
+    ).toBe(0);
   });
 
   test("plaintext agent drops require auth and preserve MIME types", async () => {
-    const { env, hasObject } = createEnv(
+    const { env, hasObject } = await createEnv(
       {
         ALLOW_UNAUTHENTICATED_ACCESS: undefined,
         APP_ACCESS_TOKEN: "drop-admin-secret",
@@ -256,130 +302,231 @@ describe("Durable Deletion Recovery, Transient Read Recovery & Lazy Sweep (edge-
   });
 });
 
-describe("MCP /mcp Streamable-HTTP (2025-11-25) & All 4 Tools", () => {
-  test("enforces Bearer auth, schema validation, and executes create_drop, get_drop_metadata, list_drops, delete_drop", async () => {
-    const { env } = createEnv({}, "edge-v1");
+describe("MCP /mcp Streamable-HTTP (2025-11-25), Takosumi Interface OAuth & All 4 Tools", () => {
+  test("verifies Takosumi Interface OAuth (taksrv_*) + RFC 9728 metadata + positive cache", async () => {
+    const oauthMock = createMockInterfaceOAuthFetch({
+      issuerUrl: "https://accounts.takosumi.test",
+      tokens: {
+        taksrv_drop_ok: {
+          sub: "owner-drop",
+          aud: "https://drop.example.com/mcp",
+          scope: "mcp.invoke",
+          takosumi: {
+            workspace_id: "ws_drop",
+            capsule_id: "cap_drop",
+            interface_id: "if_mcp",
+            interface_binding_id: "bind_drop",
+            interface_resolved_revision: 3,
+          },
+        },
+      },
+    });
+    const { env } = await createEnv(
+      {
+        MCP_AUTH_TOKEN: undefined,
+        APP_WORKSPACE_ID: "ws_drop",
+        APP_CAPSULE_ID: "cap_drop",
+        OIDC_ISSUER_URL: "https://accounts.takosumi.test",
+        __OIDC_FETCH__: oauthMock.fetch,
+        __INTERFACE_TOKEN_CACHE__: createInterfaceTokenCache({ ttlMs: 30_000 }),
+      },
+      "edge-v1",
+    );
 
-    expect(
-      (
-        await req(env, "/mcp", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" }),
-        })
-      ).status,
-    ).toBe(401);
+    const prm = await req(env, "/.well-known/oauth-protected-resource");
+    expect(prm.status).toBe(200);
+    const prmJson = (await prm.json()) as { resource: string; authorization_servers: string[] };
+    expect(prmJson.resource).toBe("https://drop.example.com/mcp");
+    expect(prmJson.authorization_servers).toEqual(["https://accounts.takosumi.test"]);
 
-    const mcp = (body: unknown) =>
-      req(env, "/mcp", {
+    for (let i = 0; i < 2; i++) {
+      const ok = await req(env, "/mcp", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          Authorization: `Bearer ${env.MCP_AUTH_TOKEN}`,
+          Authorization: "Bearer taksrv_drop_ok",
           "MCP-Protocol-Version": "2025-11-25",
         },
-        body: JSON.stringify(body),
+        body: JSON.stringify({ jsonrpc: "2.0", id: i + 1, method: "ping" }),
       });
+      expect(ok.status).toBe(200);
+    }
+    expect(oauthMock.calls).toHaveLength(1);
 
-    // Missing required payload rejected with -32602
-    const badArgs = (await (
-      await mcp({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "tools/call",
-        params: { name: "create_drop", arguments: { ttl: "1h" } },
-      })
-    ).json()) as { error: { code: number } };
-    expect(badArgs.error.code).toBe(-32602);
-
-    const toolsRes = (await (await mcp({ jsonrpc: "2.0", id: 2, method: "tools/list" })).json()) as {
-      result: { tools: { name: string }[] };
-    };
-    expect(toolsRes.result.tools.map((t) => t.name).sort()).toEqual([
-      "create_drop",
-      "delete_drop",
-      "get_drop_metadata",
-      "list_drops",
-    ]);
-
-    const { ciphertext } = await encryptDropPayload(new TextEncoder().encode("cipher-test"), {
-      kind: "text",
+    const bad = await req(env, "/mcp", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer taksrv_bad",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "ping" }),
     });
-    const encCreate = (await (
-      await mcp({
-        jsonrpc: "2.0",
-        id: 3,
-        method: "tools/call",
-        params: {
-          name: "create_drop",
-          arguments: {
-            payload: toBase64(ciphertext),
-            encrypted: true,
-            ttl: "24h",
-            burn_after_read: true,
-          },
-        },
-      })
-    ).json()) as {
-      result: { structuredContent: { drop: { id: string; encrypted: boolean }; security_note: string } };
-    };
-    expect(encCreate.result.structuredContent.drop.encrypted).toBe(true);
-    expect(encCreate.result.structuredContent.security_note).toContain("#k=");
-
-    const plainCreate = (await (
-      await mcp({
-        jsonrpc: "2.0",
-        id: 4,
-        method: "tools/call",
-        params: {
-          name: "create_drop",
-          arguments: {
-            payload: "build log summary",
-            encrypted: false,
-            ttl: "1h",
-            language: "plain",
-          },
-        },
-      })
-    ).json()) as {
-      result: { structuredContent: { drop: { id: string; encrypted: boolean } } };
-    };
-    expect(plainCreate.result.structuredContent.drop.encrypted).toBe(false);
-
-    const metaRes = (await (
-      await mcp({
-        jsonrpc: "2.0",
-        id: 5,
-        method: "tools/call",
-        params: {
-          name: "get_drop_metadata",
-          arguments: { id: encCreate.result.structuredContent.drop.id },
-        },
-      })
-    ).json()) as { result: { structuredContent: { drop: { burn_after_read: boolean } } } };
-    expect(metaRes.result.structuredContent.drop.burn_after_read).toBe(true);
-
-    const listRes = (await (
-      await mcp({
-        jsonrpc: "2.0",
-        id: 6,
-        method: "tools/call",
-        params: { name: "list_drops", arguments: {} },
-      })
-    ).json()) as { result: { structuredContent: { drops: unknown[] } } };
-    expect(listRes.result.structuredContent.drops).toHaveLength(2);
-
-    const delRes = (await (
-      await mcp({
-        jsonrpc: "2.0",
-        id: 7,
-        method: "tools/call",
-        params: {
-          name: "delete_drop",
-          arguments: { id: plainCreate.result.structuredContent.drop.id },
-        },
-      })
-    ).json()) as { result: { structuredContent: { deleted: boolean } } };
-    expect(delRes.result.structuredContent.deleted).toBe(true);
+    expect(bad.status).toBe(401);
+    expect(bad.headers.get("WWW-Authenticate")).toContain("resource_metadata=");
   });
+
+  for (const runtime of ["edge-v1", "d1-r2"] as const) {
+    test(`enforces Bearer auth, Origin guard, SEP-1303 schema validation, and executes all 4 MCP tools (${runtime})`, async () => {
+      const { env } = await createEnv({}, runtime);
+
+      expect(
+        (
+          await req(env, "/mcp", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" }),
+          })
+        ).status,
+      ).toBe(401);
+
+      expect(
+        (
+          await req(env, "/mcp", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Origin: "https://evil.example",
+              Authorization: `Bearer ${env.MCP_AUTH_TOKEN}`,
+            },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+          })
+        ).status,
+      ).toBe(403);
+
+      const mcp = (body: unknown) =>
+        req(env, "/mcp", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${env.MCP_AUTH_TOKEN}`,
+            "MCP-Protocol-Version": "2025-11-25",
+          },
+          body: JSON.stringify(body),
+        });
+
+      // Unknown tool -> JSON-RPC -32602
+      const unknownTool = (await (
+        await mcp({
+          jsonrpc: "2.0",
+          id: 99,
+          method: "tools/call",
+          params: { name: "nonexistent_tool", arguments: {} },
+        })
+      ).json()) as { error: { code: number } };
+      expect(unknownTool.error.code).toBe(-32602);
+
+      // Missing required payload -> MCP 2025-11-25 SEP-1303 CallToolResult isError: true
+      const badArgs = (await (
+        await mcp({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "create_drop", arguments: { ttl: "1h" } },
+        })
+      ).json()) as { result: { isError: boolean; content: { text: string }[] } };
+      expect(badArgs.result.isError).toBe(true);
+      expect(badArgs.result.content[0]!.text).toContain("payload");
+
+      const init = (await (
+        await mcp({ jsonrpc: "2.0", id: 9, method: "initialize", params: {} })
+      ).json()) as {
+        result: { serverInfo: { name: string; version: string } };
+      };
+      expect(init.result.serverInfo).toEqual({ name: "takos-drop", version: "0.2.0" });
+
+      const toolsRes = (await (
+        await mcp({ jsonrpc: "2.0", id: 2, method: "tools/list" })
+      ).json()) as {
+        result: { tools: { name: string }[] };
+      };
+      expect(toolsRes.result.tools.map((t) => t.name).sort()).toEqual([
+        "create_drop",
+        "delete_drop",
+        "get_drop_metadata",
+        "list_drops",
+      ]);
+
+      const { ciphertext } = await encryptDropPayload(new TextEncoder().encode("cipher-test"), {
+        kind: "text",
+      });
+      const encCreate = (await (
+        await mcp({
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/call",
+          params: {
+            name: "create_drop",
+            arguments: {
+              payload: toBase64(ciphertext),
+              encrypted: true,
+              ttl: "24h",
+              burn_after_read: true,
+            },
+          },
+        })
+      ).json()) as {
+        result: {
+          structuredContent: { drop: { id: string; encrypted: boolean }; security_note: string };
+        };
+      };
+      expect(encCreate.result.structuredContent.drop.encrypted).toBe(true);
+      expect(encCreate.result.structuredContent.security_note).toContain("#k=");
+
+      const plainCreate = (await (
+        await mcp({
+          jsonrpc: "2.0",
+          id: 4,
+          method: "tools/call",
+          params: {
+            name: "create_drop",
+            arguments: {
+              payload: "build log summary",
+              encrypted: false,
+              ttl: "1h",
+              language: "plain",
+            },
+          },
+        })
+      ).json()) as {
+        result: { structuredContent: { drop: { id: string; encrypted: boolean } } };
+      };
+      expect(plainCreate.result.structuredContent.drop.encrypted).toBe(false);
+
+      const metaRes = (await (
+        await mcp({
+          jsonrpc: "2.0",
+          id: 5,
+          method: "tools/call",
+          params: {
+            name: "get_drop_metadata",
+            arguments: { id: encCreate.result.structuredContent.drop.id },
+          },
+        })
+      ).json()) as { result: { structuredContent: { drop: { burn_after_read: boolean } } } };
+      expect(metaRes.result.structuredContent.drop.burn_after_read).toBe(true);
+
+      const listRes = (await (
+        await mcp({
+          jsonrpc: "2.0",
+          id: 6,
+          method: "tools/call",
+          params: { name: "list_drops", arguments: {} },
+        })
+      ).json()) as { result: { structuredContent: { drops: unknown[] } } };
+      expect(listRes.result.structuredContent.drops).toHaveLength(2);
+
+      const delRes = (await (
+        await mcp({
+          jsonrpc: "2.0",
+          id: 7,
+          method: "tools/call",
+          params: {
+            name: "delete_drop",
+            arguments: { id: plainCreate.result.structuredContent.drop.id },
+          },
+        })
+      ).json()) as { result: { structuredContent: { deleted: boolean } } };
+      expect(delRes.result.structuredContent.deleted).toBe(true);
+    });
+  }
 });

@@ -20,9 +20,15 @@ import {
   type DropKind,
   type DropTtl,
 } from "../shared/crypto";
-import { wrapObjectBucket, type AnyObjectBucketBinding } from "./bucket";
-import { randomToken, sha256Hex, timingSafeEqual } from "./security";
-import { wrapSqlDb, type AnySQLiteBinding, type EdgeSqlValue, type SqlStatement } from "./sqlite";
+import { timingSafeEqual } from "@takos-inc/edge-kit/auth";
+import { createEdgeBucketClient, type AnyBucketBinding } from "@takos-inc/edge-kit/bucket";
+import {
+  createEdgeSqliteClient,
+  type AnySqliteBinding,
+  type EdgeSqlValue,
+  type SqlStatement,
+} from "@takos-inc/edge-kit/sqlite";
+import { randomToken, sha256Hex } from "./security";
 
 const CLAIM_LEASE_MS = 30_000;
 
@@ -101,9 +107,16 @@ export function clampOffset(raw: unknown): number {
   return Math.min(100_000, Math.floor(n));
 }
 
+function truncateUtf16(value: string, maxUnits: number): string {
+  if (value.length <= maxUnits) return value;
+  const sliced = value.slice(0, maxUnits);
+  const last = sliced.charCodeAt(sliced.length - 1);
+  return last >= 0xd800 && last <= 0xdbff ? sliced.slice(0, -1) : sliced;
+}
+
 function sanitizeLabel(raw: string | undefined, maxLen: number): string {
   if (!raw) return "";
-  return raw.replace(/[\u0000-\u001f\u007f/\\]/gu, "").trim().slice(0, maxLen);
+  return truncateUtf16(raw.replace(/[\u0000-\u001f\u007f/\\]/gu, "").trim(), maxLen);
 }
 
 /**
@@ -122,12 +135,12 @@ export function sanitizeMimeType(raw: string | undefined, fallback: string): str
  * Drains durable pending object deletions; only removes queue entries after confirmed bucket deletion.
  */
 async function drainPendingDeletes(
-  dbBinding: AnySQLiteBinding,
-  bucketBinding: AnyObjectBucketBinding,
+  dbBinding: AnySqliteBinding,
+  bucketBinding: AnyBucketBinding,
   limit = 25,
 ): Promise<number> {
-  const db = wrapSqlDb(dbBinding);
-  const bucket = wrapObjectBucket(bucketBinding);
+  const db = createEdgeSqliteClient(dbBinding);
+  const bucket = createEdgeBucketClient(bucketBinding);
   const rows = await db.query<{ r2_key: string }>(
     "SELECT r2_key FROM pending_object_deletes ORDER BY created_at ASC LIMIT ?",
     [Math.max(1, Math.min(50, limit))],
@@ -159,12 +172,12 @@ async function drainPendingDeletes(
  * Uses bounded batched SQL statements (<= 4 queries per sweep).
  */
 export async function sweepExpiredDrops(
-  dbBinding: AnySQLiteBinding,
-  bucketBinding: AnyObjectBucketBinding,
+  dbBinding: AnySqliteBinding,
+  bucketBinding: AnyBucketBinding,
   nowIso = new Date().toISOString(),
   limit = 50,
 ): Promise<number> {
-  const db = wrapSqlDb(dbBinding);
+  const db = createEdgeSqliteClient(dbBinding);
   const safeLimit = Math.max(1, Math.min(50, limit));
 
   const expired = await db.query<{ id: string; r2_key: string }>(
@@ -215,12 +228,12 @@ export interface CreateDropInput {
 }
 
 export async function createDrop(
-  dbBinding: AnySQLiteBinding,
-  bucketBinding: AnyObjectBucketBinding,
+  dbBinding: AnySqliteBinding,
+  bucketBinding: AnyBucketBinding,
   input: CreateDropInput,
 ): Promise<{ drop: DropMetadata; delete_token: string }> {
-  const db = wrapSqlDb(dbBinding);
-  const bucket = wrapObjectBucket(bucketBinding);
+  const db = createEdgeSqliteClient(dbBinding);
+  const bucket = createEdgeBucketClient(bucketBinding);
 
   const encrypted = input.encrypted !== false;
   const maxAllowed = encrypted ? MAX_CIPHERTEXT_BYTES : MAX_PLAINTEXT_BYTES;
@@ -264,7 +277,7 @@ export async function createDrop(
     ? "application/octet-stream"
     : sanitizeMimeType(input.content_type, defaultMime);
 
-  await bucket.put(r2Key, input.bytes, contentType);
+  await bucket.put(r2Key, input.bytes, { contentType });
 
   try {
     await db.execute(
@@ -326,14 +339,14 @@ export async function createDrop(
 }
 
 export async function getDropMetadata(
-  dbBinding: AnySQLiteBinding,
-  bucketBinding: AnyObjectBucketBinding,
+  dbBinding: AnySqliteBinding,
+  bucketBinding: AnyBucketBinding,
   id: string,
   nowIso = new Date().toISOString(),
 ): Promise<{ status: "ok"; drop: DropMetadata } | { status: "expired" } | { status: "not_found" }> {
   const validId = validateDropId(id);
   if (!validId) return { status: "not_found" };
-  const db = wrapSqlDb(dbBinding);
+  const db = createEdgeSqliteClient(dbBinding);
 
   const row = await db.queryFirst<RawDropRow>(
     `SELECT id, r2_key, kind, encrypted, cipher, language, filename, content_type,
@@ -388,16 +401,16 @@ export type ConsumeDropResult =
  * - Durably queues object deletion in `pending_object_deletes` before deleting the `drops` row.
  */
 export async function consumeDropPayload(
-  dbBinding: AnySQLiteBinding,
-  bucketBinding: AnyObjectBucketBinding,
+  dbBinding: AnySqliteBinding,
+  bucketBinding: AnyBucketBinding,
   id: string,
   options: { isAuthenticated: boolean; method: string; nowMs?: number },
 ): Promise<ConsumeDropResult> {
   const validId = validateDropId(id);
   if (!validId) return { status: "not_found" };
 
-  const db = wrapSqlDb(dbBinding);
-  const bucket = wrapObjectBucket(bucketBinding);
+  const db = createEdgeSqliteClient(dbBinding);
+  const bucket = createEdgeBucketClient(bucketBinding);
   const nowMs = options.nowMs ?? Date.now();
   const nowIso = new Date(nowMs).toISOString();
   const claimUntilIso = new Date(nowMs + CLAIM_LEASE_MS).toISOString();
@@ -466,7 +479,8 @@ export async function consumeDropPayload(
 
   let bytes: ArrayBuffer | null;
   try {
-    bytes = await bucket.get(row.r2_key);
+    const obj = await bucket.get(row.r2_key);
+    bytes = obj ? await obj.arrayBuffer() : null;
   } catch (err) {
     // Transient bucket retrieval failure: roll back our claim so recipient can retry cleanly
     await db
@@ -507,14 +521,14 @@ export async function consumeDropPayload(
 }
 
 export async function listDrops(
-  dbBinding: AnySQLiteBinding,
-  bucketBinding: AnyObjectBucketBinding,
+  dbBinding: AnySqliteBinding,
+  bucketBinding: AnyBucketBinding,
   options: { limit?: number; offset?: number; nowIso?: string } = {},
 ): Promise<{ drops: DropMetadata[]; total: number; limit: number; offset: number }> {
   const nowIso = options.nowIso ?? new Date().toISOString();
   await sweepExpiredDrops(dbBinding, bucketBinding, nowIso, 50);
 
-  const db = wrapSqlDb(dbBinding);
+  const db = createEdgeSqliteClient(dbBinding);
   const limit = clampLimit(options.limit, 50, 90);
   const offset = clampOffset(options.offset);
 
@@ -544,14 +558,14 @@ export async function listDrops(
 }
 
 export async function deleteDrop(
-  dbBinding: AnySQLiteBinding,
-  bucketBinding: AnyObjectBucketBinding,
+  dbBinding: AnySqliteBinding,
+  bucketBinding: AnyBucketBinding,
   id: string,
   options: { isAuthenticated: boolean; deleteToken?: string | null },
 ): Promise<{ status: "deleted"; id: string } | { status: "unauthorized" } | { status: "not_found" }> {
   const validId = validateDropId(id);
   if (!validId) return { status: "not_found" };
-  const db = wrapSqlDb(dbBinding);
+  const db = createEdgeSqliteClient(dbBinding);
 
   const row = await db.queryFirst<{ id: string; r2_key: string; delete_token_hash: string }>(
     "SELECT id, r2_key, delete_token_hash FROM drops WHERE id = ? LIMIT 1",

@@ -3,12 +3,25 @@
  */
 
 import {
+  getCanonicalOrigin,
+  jsonResponse,
+  readBoundedBytes,
+  safeDecodePathParam,
+  withSecurityHeaders,
+} from "@takos-inc/edge-kit/http";
+import { createMcpHandler, toolJson, type McpToolDefinition } from "@takos-inc/edge-kit/mcp";
+import {
   MAX_CIPHERTEXT_BYTES,
   fromBase64,
   normalizeKind,
   normalizeTtl,
 } from "../shared/crypto";
-import { checkAppAuth, handleAuthRoute, handleProtectedResourceMetadata } from "./auth";
+import {
+  authorizeMcpRequest,
+  checkAppAuth,
+  handleAuthRoute,
+  handleProtectedResourceMetadata,
+} from "./auth";
 import {
   consumeDropPayload,
   createDrop,
@@ -16,18 +29,10 @@ import {
   getDropMetadata,
   listDrops,
 } from "./db";
-import { handleMcpRequest, type McpToolDefinition } from "./mcp";
-import {
-  applySecurityHeaders,
-  getCanonicalOrigin,
-  jsonResponse,
-  readBoundedBytes,
-  readBoundedJson,
-  safeDecodePathParam,
-  verifySameOriginCsrf,
-} from "./security";
+import { readBoundedJsonObject, verifySameOriginCsrf } from "./security";
 import type { DropEnv, ExecutionContextLike } from "./types";
 
+const APP_VERSION = "0.2.0";
 const textEncoder = new TextEncoder();
 
 const SPA_SHELL_HTML = `<!DOCTYPE html>
@@ -133,14 +138,14 @@ function buildMcpTools(env: DropEnv): McpToolDefinition[] {
           content_type: args.content_type as string | undefined,
         });
 
-        return {
+        return toolJson({
           drop,
           url: `${origin}/d/${drop.id}`,
           delete_token,
           security_note: encrypted
             ? "Stored as opaque ciphertext. Append your client-side key in #k=<base64url-key> so the server never sees the key."
             : "Stored as an explicit unencrypted agent drop (encrypted: false). Authentication is required to read when auth is enabled.",
-        };
+        });
       },
     },
     {
@@ -162,7 +167,7 @@ function buildMcpTools(env: DropEnv): McpToolDefinition[] {
         if (res.status !== "ok") {
           throw new Error(res.status === "expired" ? "Drop expired or burned" : "Drop not found");
         }
-        return { drop: res.drop, url: `${origin}/d/${res.drop.id}` };
+        return toolJson({ drop: res.drop, url: `${origin}/d/${res.drop.id}` });
       },
     },
     {
@@ -178,10 +183,12 @@ function buildMcpTools(env: DropEnv): McpToolDefinition[] {
         },
       },
       handler: async (args) => {
-        return listDrops(env.DB, env.BUCKET, {
-          limit: args.limit as number | undefined,
-          offset: args.offset as number | undefined,
-        });
+        return toolJson(
+          await listDrops(env.DB, env.BUCKET, {
+            limit: args.limit as number | undefined,
+            offset: args.offset as number | undefined,
+          }),
+        );
       },
     },
     {
@@ -200,7 +207,7 @@ function buildMcpTools(env: DropEnv): McpToolDefinition[] {
         const id = args.id as string;
         const res = await deleteDrop(env.DB, env.BUCKET, id, { isAuthenticated: true });
         if (res.status !== "deleted") throw new Error("Drop not found");
-        return { deleted: true, id: res.id };
+        return toolJson({ deleted: true, id: res.id });
       },
     },
   ];
@@ -215,7 +222,7 @@ export async function handleFetch(
   const path = url.pathname;
 
   if (path === "/healthz" && request.method === "GET") {
-    return jsonResponse({ ok: true, service: "takos-drop", version: "0.1.0" });
+    return jsonResponse({ ok: true, service: "takos-drop", version: APP_VERSION });
   }
 
   const prm = handleProtectedResourceMetadata(request, url, env);
@@ -223,12 +230,15 @@ export async function handleFetch(
 
   // Streamable-HTTP MCP endpoint (allow up to 15 MiB for base64-encoded 10 MiB drops)
   if (path === "/mcp") {
-    return handleMcpRequest(request, env, {
-      serverName: "takos-drop",
-      serverVersion: "0.1.0",
+    const handleMcp = createMcpHandler({
+      serverInfo: { name: "takos-drop", version: APP_VERSION },
+      ...(env.APP_URL ? { canonicalAppUrl: env.APP_URL } : {}),
       maxBodyBytes: 15 * 1024 * 1024,
+      validationErrorMode: "tool-error",
+      authorize: (req) => authorizeMcpRequest(req, env),
       tools: buildMcpTools(env),
     });
+    return handleMcp(request);
   }
 
   // Auth routes
@@ -246,9 +256,9 @@ export async function handleFetch(
     // GET /api/drops/:id (metadata only — never burns)
     const metaMatch = /^\/api\/drops\/([^/]+)$/u.exec(path);
     if (metaMatch && request.method === "GET") {
-      const id = safeDecodePathParam(metaMatch[1]!);
-      if (id === null) return jsonResponse({ error: "Malformed drop ID" }, 400);
-      const res = await getDropMetadata(env.DB, env.BUCKET, id);
+      const decoded = safeDecodePathParam(metaMatch[1]!);
+      if (!decoded.ok) return jsonResponse({ error: "Malformed drop ID" }, 400);
+      const res = await getDropMetadata(env.DB, env.BUCKET, decoded.value);
       if (res.status === "not_found") return jsonResponse({ error: "Drop not found" }, 404);
       if (res.status === "expired") {
         return jsonResponse({ error: "Drop has expired or burned" }, 410);
@@ -262,14 +272,18 @@ export async function handleFetch(
     // POST (and GET for non-limited drops) /api/drops/:id/payload
     const payloadMatch = /^\/api\/drops\/([^/]+)\/payload$/u.exec(path);
     if (payloadMatch && (request.method === "POST" || request.method === "GET")) {
-      const id = safeDecodePathParam(payloadMatch[1]!);
-      if (id === null) return jsonResponse({ error: "Malformed drop ID" }, 400);
+      const decoded = safeDecodePathParam(payloadMatch[1]!);
+      if (!decoded.ok) return jsonResponse({ error: "Malformed drop ID" }, 400);
 
-      if (request.method === "POST" && auth.viaCookie && !verifySameOriginCsrf(request, env.APP_URL)) {
+      if (
+        request.method === "POST" &&
+        auth.viaCookie &&
+        !verifySameOriginCsrf(request, env.APP_URL)
+      ) {
         return jsonResponse({ error: "Cross-origin payload consumption rejected" }, 403);
       }
 
-      const res = await consumeDropPayload(env.DB, env.BUCKET, id, {
+      const res = await consumeDropPayload(env.DB, env.BUCKET, decoded.value, {
         isAuthenticated: auth.authenticated,
         method: request.method,
       });
@@ -302,7 +316,7 @@ export async function handleFetch(
           res.drop.filename.replace(/[^a-zA-Z0-9._-]/gu, "_") || `drop-${res.drop.id}.bin`;
         headers.set("Content-Disposition", `attachment; filename="${safeName}"`);
       }
-      return applySecurityHeaders(new Response(res.bytes, { status: 200, headers }));
+      return withSecurityHeaders(new Response(res.bytes, { status: 200, headers }));
     }
 
     // DELETE /api/drops/:id (workspace auth OR valid X-Delete-Token)
@@ -310,10 +324,10 @@ export async function handleFetch(
       if (auth.authenticated && auth.viaCookie && !verifySameOriginCsrf(request, env.APP_URL)) {
         return jsonResponse({ error: "Cross-origin mutation rejected" }, 403);
       }
-      const id = safeDecodePathParam(metaMatch[1]!);
-      if (id === null) return jsonResponse({ error: "Malformed drop ID" }, 400);
+      const decoded = safeDecodePathParam(metaMatch[1]!);
+      if (!decoded.ok) return jsonResponse({ error: "Malformed drop ID" }, 400);
       const deleteToken = request.headers.get("X-Delete-Token");
-      const res = await deleteDrop(env.DB, env.BUCKET, id, {
+      const res = await deleteDrop(env.DB, env.BUCKET, decoded.value, {
         isAuthenticated: auth.authenticated,
         deleteToken,
       });
@@ -336,8 +350,12 @@ export async function handleFetch(
     }
 
     if (path === "/api/drops" && request.method === "GET") {
-      const limit = url.searchParams.get("limit") ? Number(url.searchParams.get("limit")) : undefined;
-      const offset = url.searchParams.get("offset") ? Number(url.searchParams.get("offset")) : undefined;
+      const limit = url.searchParams.get("limit")
+        ? Number(url.searchParams.get("limit"))
+        : undefined;
+      const offset = url.searchParams.get("offset")
+        ? Number(url.searchParams.get("offset"))
+        : undefined;
       const listed = await listDrops(env.DB, env.BUCKET, { limit, offset });
       return jsonResponse({
         ...listed,
@@ -349,7 +367,7 @@ export async function handleFetch(
       const contentType = (request.headers.get("Content-Type") ?? "").toLowerCase();
 
       if (contentType.includes("application/json")) {
-        const parsed = await readBoundedJson<{
+        const parsed = await readBoundedJsonObject<{
           payload_base64?: unknown;
           content?: unknown;
           kind?: unknown;
@@ -371,11 +389,18 @@ export async function handleFetch(
           } catch {
             return jsonResponse({ error: "Invalid payload_base64" }, 400);
           }
-        } else if (!encrypted && typeof parsed.data.content === "string" && parsed.data.content) {
+        } else if (
+          !encrypted &&
+          typeof parsed.data.content === "string" &&
+          parsed.data.content
+        ) {
           bytes = textEncoder.encode(parsed.data.content);
         } else {
           return jsonResponse(
-            { error: "Provide payload_base64 (for encrypted drops) or content with encrypted: false" },
+            {
+              error:
+                "Provide payload_base64 (for encrypted drops) or content with encrypted: false",
+            },
             400,
           );
         }
@@ -449,7 +474,7 @@ export async function handleFetch(
     (path === "/" || path === "/index.html" || /^\/d\/[A-Za-z0-9_-]{12,64}$/u.test(path)) &&
     (request.method === "GET" || request.method === "HEAD")
   ) {
-    return applySecurityHeaders(
+    return withSecurityHeaders(
       new Response(request.method === "HEAD" ? null : SPA_SHELL_HTML, {
         status: 200,
         headers: {
@@ -463,10 +488,10 @@ export async function handleFetch(
   // Exact static assets (app.js, styles.css, icon.svg)
   if (env.ASSETS) {
     const assetRes = await env.ASSETS.fetch(request);
-    return applySecurityHeaders(assetRes);
+    return withSecurityHeaders(assetRes);
   }
 
-  return applySecurityHeaders(new Response("Not Found", { status: 404 }));
+  return withSecurityHeaders(new Response("Not Found", { status: 404 }));
 }
 
 export default {
