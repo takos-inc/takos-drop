@@ -302,21 +302,30 @@ export async function handleFetch(
         return jsonResponse({ error: "Drop has expired or been burned" }, 410);
       }
 
+      const responseContentType =
+        !res.drop.encrypted && res.drop.kind === "text"
+          ? "text/plain; charset=utf-8"
+          : "application/octet-stream";
+      const defaultFilename =
+        !res.drop.encrypted && res.drop.kind === "text"
+          ? `drop-${res.drop.id}.txt`
+          : `drop-${res.drop.id}.bin`;
+      const sanitizedFilename = !res.drop.encrypted
+        ? res.drop.filename.replace(/[^a-zA-Z0-9._-]/gu, "_").replace(/^\.+/u, "")
+        : "";
+      const safeName = sanitizedFilename || defaultFilename;
+
       const headers = new Headers({
-        "Content-Type": res.drop.encrypted
-          ? "application/octet-stream"
-          : res.drop.content_type || "application/octet-stream",
+        "Content-Type": responseContentType,
+        "Content-Disposition": `attachment; filename="${safeName}"`,
         "Cache-Control": "no-store",
         "X-Drop-Encrypted": res.drop.encrypted ? "1" : "0",
         "X-Drop-Burned": res.burned ? "1" : "0",
         "X-Drop-Downloads": String(res.drop.downloads),
       });
-      if (!res.drop.encrypted && res.drop.kind === "file") {
-        const safeName =
-          res.drop.filename.replace(/[^a-zA-Z0-9._-]/gu, "_") || `drop-${res.drop.id}.bin`;
-        headers.set("Content-Disposition", `attachment; filename="${safeName}"`);
-      }
-      return withSecurityHeaders(new Response(res.bytes, { status: 200, headers }));
+      return withSecurityHeaders(new Response(res.bytes, { status: 200, headers }), {
+        contentSecurityPolicy: "default-src 'none'; frame-ancestors 'none'; sandbox",
+      });
     }
 
     // DELETE /api/drops/:id (workspace auth OR valid X-Delete-Token)

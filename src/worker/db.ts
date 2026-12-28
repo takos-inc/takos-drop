@@ -277,7 +277,7 @@ export async function createDrop(
     ? "application/octet-stream"
     : sanitizeMimeType(input.content_type, defaultMime);
 
-  await bucket.put(r2Key, input.bytes, { contentType });
+  await bucket.put(r2Key, input.bytes, { contentType: "application/octet-stream" });
 
   try {
     await db.execute(
