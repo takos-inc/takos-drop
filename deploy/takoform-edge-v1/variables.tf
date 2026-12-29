@@ -54,7 +54,7 @@ variable "worker_manifest_sha256" {
 variable "assets_manifest_url" {
   description = "Public HTTPS URL of the StaticAssetBundle/1.0.0 JSON manifest for Takos Drop UI assets."
   type        = string
-  default     = "https://raw.githubusercontent.com/takos-inc/takos-drop/67c5c9cb6211039e05309f86c72f8848deb4a4c2/deploy/takoform-edge-v1/artifacts/assets-manifest.json"
+  default     = "https://raw.githubusercontent.com/takos-inc/takos-drop/6699d73ecf2dbd07fbd793d444df5054c672cdae/deploy/takoform-edge-v1/artifacts/assets-manifest.json"
   nullable    = false
 
   validation {
@@ -71,7 +71,7 @@ variable "assets_manifest_url" {
 variable "assets_manifest_sha256" {
   description = "Lowercase 64-hex SHA-256 digest of assets-manifest.json."
   type        = string
-  default     = "9d44ffa4e503dbd0b1d5e46fd7a4e13605797807d370a2dbc0607c1f83f6717f"
+  default     = "dc0e69ef1e805f5db2af712c978e446ed754c84d2a8d6800af00c8a57b32bb43"
   nullable    = false
 
   validation {
@@ -83,7 +83,7 @@ variable "assets_manifest_sha256" {
 variable "schema_manifest_url" {
   description = "Public HTTPS URL of the SQLiteMigrationSet/1.0.0 JSON manifest for Takos Drop."
   type        = string
-  default     = "https://raw.githubusercontent.com/takos-inc/takos-drop/67c5c9cb6211039e05309f86c72f8848deb4a4c2/deploy/takoform-edge-v1/artifacts/schema-manifest.json"
+  default     = "https://raw.githubusercontent.com/takos-inc/takos-drop/6699d73ecf2dbd07fbd793d444df5054c672cdae/deploy/takoform-edge-v1/artifacts/schema-manifest.json"
   nullable    = false
 
   validation {
@@ -100,7 +100,7 @@ variable "schema_manifest_url" {
 variable "schema_manifest_sha256" {
   description = "Lowercase 64-hex SHA-256 digest of schema-manifest.json."
   type        = string
-  default     = "e5efe287dd541f214df3839c9aa7b40c4606ed272246534b9884cd39a2b254b8"
+  default     = "141fa7c9312158a6ddeb9121b35dc7ede3c8b13643f91b9cc7c16ee8536f5e46"
   nullable    = false
 
   validation {
