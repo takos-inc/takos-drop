@@ -3,8 +3,8 @@
   "files": [
     {
       "path": "index.mjs",
-      "url": "https://raw.githubusercontent.com/takos-inc/takos-drop/04fd92bf4051f196f1a962c3c1858a441f58b05d/deploy/takoform-edge-v1/artifacts/worker/index.mjs",
-      "sha256": "d709d54f652e74a68448752b75d5b87047b954e75e7c687ce5a8bdef6fa2c07a",
+      "url": "https://raw.githubusercontent.com/takos-inc/takos-drop/c4c156c2aebe46123850fc0ba9b0c9e0768e1efc/deploy/takoform-edge-v1/artifacts/worker/index.mjs",
+      "sha256": "c50523e50c5fae6cab72821b909140d5aa4603059d170d1239ab44af7f94e113",
       "mediaType": "application/javascript+module"
     }
   ]
