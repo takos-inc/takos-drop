@@ -2,13 +2,11 @@
  * Pure WebCrypto authentication for Takoform Edge v1 apps:
  * - MCP Bearer auth via @takos-inc/edge-kit/auth (constant-time MCP_AUTH_TOKEN,
  *   Takosumi Interface OAuth opaque `taksrv_*` tokens via `/oauth/userinfo`, RFC 9728 metadata)
- *   plus OIDC JWKS Bearer JWT fallback
  * - Browser sign-in via Takosumi Accounts OIDC PKCE (authorization code + S256 + JWKS RS256/ES256),
  *   optional APP_ACCESS_TOKEN passphrase/bearer gate, or ALLOW_UNAUTHENTICATED_ACCESS
  */
 
 import {
-  TAKOSUMI_INTERFACE_TOKEN_PREFIX,
   authenticateRequest,
   createInterfaceTokenCache,
   createProtectedResourceMetadataResponse,
@@ -431,8 +429,9 @@ export async function checkAppAuth(request: Request, env: AuthEnv): Promise<Auth
  * Authorizes Streamable-HTTP MCP requests using @takos-inc/edge-kit/auth:
  * 1. Standalone constant-time MCP_AUTH_TOKEN (if configured)
  * 2. Takosumi Interface OAuth opaque token (`taksrv_*`) validated via `/oauth/userinfo`
- * 3. OIDC JWKS Bearer JWT fallback (if issuer configured and non-opaque 3-part JWT supplied)
- * 4. Explicit MCP_ALLOW_UNAUTHENTICATED === "1" ONLY when neither MCP_AUTH_TOKEN nor OIDC issuer is set
+ * 3. Explicit MCP_ALLOW_UNAUTHENTICATED === "1" ONLY when neither MCP_AUTH_TOKEN nor OIDC issuer is set
+ * OIDC ID tokens are for browser sign-in, not MCP invocation. Invocation requires
+ * the interface OAuth access token's scope, audience, and binding evidence.
  */
 export async function authorizeMcpRequest(
   request: Request,
@@ -469,42 +468,6 @@ export async function authorizeMcpRequest(
     realm: "mcp",
     ...(issuer ? { resourceMetadataUrl: `${origin}/.well-known/oauth-protected-resource` } : {}),
   });
-
-  if (authResult.ok) {
-    return authResult;
-  }
-
-  // Fallback for OIDC JWKS Bearer JWTs when issuer is configured
-  const bearer = extractBearerToken(request);
-  if (
-    bearer &&
-    issuer &&
-    !bearer.startsWith(TAKOSUMI_INTERFACE_TOKEN_PREFIX) &&
-    bearer.split(".").length === 3
-  ) {
-    try {
-      const discovery = await fetchOidcDiscovery(env);
-      const expectedAudiences = [
-        `${origin}/mcp`,
-        origin,
-        ...(env.OIDC_CLIENT_ID?.trim() ? [env.OIDC_CLIENT_ID.trim()] : []),
-        ...(capsuleId ? [capsuleId] : []),
-      ];
-      const claims = await verifyJwtWithJwks({
-        token: bearer,
-        jwksUri: discovery.jwks_uri,
-        expectedIssuer: discovery.issuer,
-        expectedAudiences,
-        ownerSub,
-        fetchFn: env.__OIDC_FETCH__ ?? fetch,
-      });
-      if (claims) {
-        return { ok: true, auth: { method: "oidc_jwt", subject: String(claims.sub) } };
-      }
-    } catch {
-      // Fall through to fail-closed 401 challenge from authenticateRequest
-    }
-  }
 
   return authResult;
 }

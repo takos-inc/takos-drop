@@ -167,10 +167,18 @@ variable "takosumi_accounts_redirect_uri" {
 }
 
 variable "takosumi_accounts_owner_sub" {
-  description = "Optional pairwise owner subject restricting OIDC sign-in to a single owner account."
+  description = "Optional pairwise owner subject restricting OIDC sign-in and Interface OAuth MCP invocation to one account. Requires issuer and client ID."
   type        = string
   default     = ""
   nullable    = false
+
+  validation {
+    condition = trimspace(var.takosumi_accounts_owner_sub) == "" || (
+      trimspace(var.takosumi_accounts_issuer_url) != "" &&
+      trimspace(var.takosumi_accounts_client_id) != ""
+    )
+    error_message = "takosumi_accounts_owner_sub requires both takosumi_accounts_issuer_url and takosumi_accounts_client_id."
+  }
 }
 
 variable "app_session_secret" {

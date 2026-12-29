@@ -11,6 +11,7 @@ import {
 } from "@takos-inc/edge-kit/testing";
 import { createEdgeSqliteClient } from "@takos-inc/edge-kit/sqlite";
 import { decryptDropPayload, encryptDropPayload, toBase64 } from "../src/shared/crypto";
+import { authorizeMcpRequest } from "../src/worker/auth";
 import { createDrop, sanitizeMimeType, sweepExpiredDrops } from "../src/worker/db";
 import { handleFetch } from "../src/worker/index";
 import type { DropEnv } from "../src/worker/types";
@@ -304,6 +305,13 @@ describe("Durable Deletion Recovery, Transient Read Recovery & Lazy Sweep (edge-
 
 describe("MCP /mcp Streamable-HTTP (2025-11-25), Takosumi Interface OAuth & All 4 Tools", () => {
   test("verifies Takosumi Interface OAuth (taksrv_*) + RFC 9728 metadata + positive cache", async () => {
+    const binding = {
+      workspace_id: "ws_drop",
+      capsule_id: "cap_drop",
+      interface_id: "if_mcp",
+      interface_binding_id: "bind_drop",
+      interface_resolved_revision: 3,
+    };
     const oauthMock = createMockInterfaceOAuthFetch({
       issuerUrl: "https://accounts.takosumi.test",
       tokens: {
@@ -311,13 +319,38 @@ describe("MCP /mcp Streamable-HTTP (2025-11-25), Takosumi Interface OAuth & All 
           sub: "owner-drop",
           aud: "https://drop.example.com/mcp",
           scope: "mcp.invoke",
-          takosumi: {
-            workspace_id: "ws_drop",
-            capsule_id: "cap_drop",
-            interface_id: "if_mcp",
-            interface_binding_id: "bind_drop",
-            interface_resolved_revision: 3,
-          },
+          takosumi: binding,
+        },
+        taksrv_wrong_type: {
+          token_use: "oauth_access",
+          sub: "owner-drop",
+          aud: "https://drop.example.com/mcp",
+          scope: "mcp.invoke",
+          takosumi: binding,
+        },
+        taksrv_wrong_scope: {
+          sub: "owner-drop",
+          aud: "https://drop.example.com/mcp",
+          scope: "openid",
+          takosumi: binding,
+        },
+        taksrv_wrong_audience: {
+          sub: "owner-drop",
+          aud: "https://drop.example.com",
+          scope: "mcp.invoke",
+          takosumi: binding,
+        },
+        taksrv_wrong_capsule: {
+          sub: "owner-drop",
+          aud: "https://drop.example.com/mcp",
+          scope: "mcp.invoke",
+          takosumi: { ...binding, capsule_id: "cap_other" },
+        },
+        taksrv_wrong_owner: {
+          sub: "other-owner",
+          aud: "https://drop.example.com/mcp",
+          scope: "mcp.invoke",
+          takosumi: binding,
         },
       },
     });
@@ -326,6 +359,7 @@ describe("MCP /mcp Streamable-HTTP (2025-11-25), Takosumi Interface OAuth & All 
         MCP_AUTH_TOKEN: undefined,
         APP_WORKSPACE_ID: "ws_drop",
         APP_CAPSULE_ID: "cap_drop",
+        OIDC_OWNER_SUB: "owner-drop",
         OIDC_ISSUER_URL: "https://accounts.takosumi.test",
         __OIDC_FETCH__: oauthMock.fetch,
         __INTERFACE_TOKEN_CACHE__: createInterfaceTokenCache({ ttlMs: 30_000 }),
@@ -353,6 +387,21 @@ describe("MCP /mcp Streamable-HTTP (2025-11-25), Takosumi Interface OAuth & All 
     }
     expect(oauthMock.calls).toHaveLength(1);
 
+    for (const token of [
+      "taksrv_wrong_type",
+      "taksrv_wrong_scope",
+      "taksrv_wrong_audience",
+      "taksrv_wrong_capsule",
+      "taksrv_wrong_owner",
+    ]) {
+      const denied = await req(env, "/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 20, method: "ping" }),
+      });
+      expect(denied.status).toBe(401);
+    }
+
     const bad = await req(env, "/mcp", {
       method: "POST",
       headers: {
@@ -363,6 +412,64 @@ describe("MCP /mcp Streamable-HTTP (2025-11-25), Takosumi Interface OAuth & All 
     });
     expect(bad.status).toBe(401);
     expect(bad.headers.get("WWW-Authenticate")).toContain("resource_metadata=");
+  });
+
+  test("rejects a signed OIDC ID token at MCP even when its audience matches the app", async () => {
+    const issuer = "https://accounts.takosumi.test";
+    const clientId = "drop-client";
+    const keys = await crypto.subtle.generateKey(
+      {
+        name: "RSASSA-PKCS1-v1_5",
+        modulusLength: 2048,
+        publicExponent: new Uint8Array([1, 0, 1]),
+        hash: "SHA-256",
+      },
+      true,
+      ["sign", "verify"],
+    );
+    const publicJwk = await crypto.subtle.exportKey("jwk", keys.publicKey);
+    const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
+    const signingInput = `${encode({ alg: "RS256", kid: "id-token-key" })}.${encode({
+      iss: issuer,
+      sub: "owner-drop",
+      aud: clientId,
+      exp: Math.floor(Date.now() / 1000) + 600,
+    })}`;
+    const signature = await crypto.subtle.sign(
+      "RSASSA-PKCS1-v1_5",
+      keys.privateKey,
+      new TextEncoder().encode(signingInput),
+    );
+    const idToken = `${signingInput}.${Buffer.from(signature).toString("base64url")}`;
+    const oidcFetch = (async (input: RequestInfo | URL): Promise<Response> => {
+      const url = String(input);
+      if (url === `${issuer}/.well-known/openid-configuration`) {
+        return Response.json({
+          issuer,
+          authorization_endpoint: `${issuer}/oauth/authorize`,
+          token_endpoint: `${issuer}/oauth/token`,
+          jwks_uri: `${issuer}/oauth/jwks`,
+        });
+      }
+      if (url === `${issuer}/oauth/jwks`) {
+        return Response.json({ keys: [{ ...publicJwk, kid: "id-token-key", use: "sig" }] });
+      }
+      return new Response(null, { status: 404 });
+    }) as typeof fetch;
+    const result = await authorizeMcpRequest(
+      new Request("https://drop.example.com/mcp", {
+        headers: { Authorization: `Bearer ${idToken}` },
+      }),
+      {
+        OIDC_ISSUER_URL: issuer,
+        OIDC_CLIENT_ID: clientId,
+        APP_WORKSPACE_ID: "ws_drop",
+        APP_CAPSULE_ID: "cap_drop",
+        OIDC_OWNER_SUB: "owner-drop",
+        __OIDC_FETCH__: oidcFetch,
+      },
+    );
+    expect(result).toMatchObject({ ok: false, status: 401 });
   });
 
   for (const runtime of ["edge-v1", "d1-r2"] as const) {
