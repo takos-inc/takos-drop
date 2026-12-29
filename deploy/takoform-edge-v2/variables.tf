@@ -29,7 +29,7 @@ variable "app_url" {
 variable "worker_manifest_url" {
   description = "Public HTTPS URL of the Worker/2.0.0 code JSON manifest for Takos Drop."
   type        = string
-  default     = "https://raw.githubusercontent.com/takos-inc/takos-drop/67c5c9cb6211039e05309f86c72f8848deb4a4c2/deploy/takoform-edge-v1/artifacts/worker-manifest.json"
+  default     = "https://raw.githubusercontent.com/takos-inc/takos-drop/ed98748284954af04517008a526475614abbdf99/deploy/takoform-edge-v1/artifacts/worker-manifest.json"
   nullable    = false
 
   validation {
@@ -46,7 +46,7 @@ variable "worker_manifest_url" {
 variable "worker_manifest_sha256" {
   description = "Lowercase 64-hex SHA-256 digest of worker-manifest.json."
   type        = string
-  default     = "e3c595a98544e853404b079dd72bd5252fd60bb90a3d439de3da5478d6be99a3"
+  default     = "d70e91b145c6c21682fbc8476d5490422d16271391f55c0675a90dfa0d00667c"
   nullable    = false
 
   validation {
